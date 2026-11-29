@@ -8,9 +8,12 @@ How recognition works (no trained AI model needed):
   3. Every other coin is matched to Rs 1 / Rs 2 / Rs 5 by its real size in mm.
   4. You can correct any value in the table and the totals update at once.
 """
+import base64
 import collections
 import hashlib
 import io
+import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -18,6 +21,7 @@ from datetime import datetime
 import cv2
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from PIL import Image, ImageOps
 
@@ -49,8 +53,21 @@ COLORS = {
     2: (67, 160, 71),
     5: (142, 36, 170),
     10: (251, 140, 0),
+    20: (0, 172, 193),
     0: (229, 57, 53),
 }
+
+# AI mode can also recognise the Rs 20 coin.
+AI_DENOMS = [1, 2, 5, 10, 20]
+AI_OPTIONS = ["₹1", "₹2", "₹5", "₹10", "₹20", "Unknown"]
+AI_LABEL_TO_VALUE = {"₹1": 1, "₹2": 2, "₹5": 5, "₹10": 10, "₹20": 20, "Unknown": 0}
+AI_VALUE_TO_LABEL = {v: k for k, v in AI_LABEL_TO_VALUE.items()}
+AI_MODELS = {
+    "Standard (faster, lower cost)": "claude-sonnet-5-5",
+    "Most accurate (slower, higher cost)": "claude-opus-5-5",
+}
+API_URL = "https://api.anthropic.com/v1/messages"
+API_VERSION = "2026-10-21"
 
 # ===== ENGINE (no Streamlit calls below this line until "UI") =====
 
@@ -276,19 +293,238 @@ def draw(rgb, coins):
     return out
 
 
-def summarise(values):
-    """values: list of ints (0 = unknown) -> (summary DataFrame, total, unknown_count)."""
-    counts = {d: sum(1 for v in values if v == d) for d in DENOMS}
-    summary = pd.DataFrame(
-        {
-            "Denomination": [f"₹{d}" for d in DENOMS],
-            "Quantity": [counts[d] for d in DENOMS],
-            "Subtotal (₹)": [counts[d] * d for d in DENOMS],
-        }
-    )
-    total = int(sum(counts[d] * d for d in DENOMS))
+def summarise(values, denoms=None):
+    """values: list of ints (0 = unknown) -> (summary DataFrame, total, unknown_count).
+
+    The summary table ends with a TOTAL row, so the final total is always visible.
+    """
+    denoms = denoms or DENOMS
+    counts = {d: sum(1 for v in values if v == d) for d in denoms}
+    total = int(sum(counts[d] * d for d in denoms))
+    rows = [
+        {"Denomination": f"₹{d}", "Quantity": counts[d], "Subtotal (₹)": counts[d] * d}
+        for d in denoms
+        if counts[d] > 0 or d in DENOMS
+    ]
+    rows.append({"Denomination": "TOTAL", "Quantity": int(sum(counts.values())), "Subtotal (₹)": total})
     unknown = sum(1 for v in values if v == 0)
-    return summary, total, unknown
+    return pd.DataFrame(rows), total, unknown
+
+
+# ---------------------------------------------------------------------------
+# Photo enhancement
+# ---------------------------------------------------------------------------
+def enhance_photo(rgb, strength=1.0):
+    """Clean up a coin photo so detection and AI see it better.
+
+    Steps: remove camera noise, fix the colour cast (white balance), boost local
+    contrast (so coin edges and engravings stand out) and sharpen.
+    strength: 0.5 (gentle) .. 1.5 (strong).
+    """
+    img = np.ascontiguousarray(rgb)
+    # 1) Denoise (colour-aware, keeps edges)
+    h = float(np.clip(3 * strength, 1, 8))
+    img = cv2.fastNlMeansDenoisingColored(img, None, h, h, 7, 21)
+    # 2) Gray-world white balance, limited so it never goes wild
+    f = img.astype(np.float32)
+    means = f.reshape(-1, 3).mean(axis=0)
+    gain = np.clip(means.mean() / np.maximum(means, 1e-3), 0.75, 1.35)
+    img = np.clip(f * gain, 0, 255).astype(np.uint8)
+    # 3) Local contrast on brightness only (colours stay natural)
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
+    clahe = cv2.createCLAHE(clipLimit=1.5 + 1.0 * strength, tileGridSize=(8, 8))
+    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+    img = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    # 4) Unsharp mask
+    soft = cv2.GaussianBlur(img, (0, 0), 2.0)
+    amount = 0.6 * strength
+    img = cv2.addWeighted(img, 1 + amount, soft, -amount, 0)
+    return np.ascontiguousarray(img)
+
+
+# ---------------------------------------------------------------------------
+# AI recognition (Claude vision, called over plain HTTPS)
+# ---------------------------------------------------------------------------
+AI_TOOL = {
+    "name": "report_coins",
+    "description": "Report every Indian coin visible in the photo, including partly hidden and overlapping coins.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "coins": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "type": "integer",
+                            "enum": [0, 1, 2, 5, 10, 20],
+                            "description": "Face value in rupees. Use 0 only if it truly cannot be told.",
+                        },
+                        "x": {"type": "number", "description": "Centre x in pixels of the image you were given."},
+                        "y": {"type": "number", "description": "Centre y in pixels of the image you were given."},
+                        "radius": {"type": "number", "description": "Radius in pixels, estimated from the full outline."},
+                        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                        "overlapping": {
+                            "type": "boolean",
+                            "description": "True if this coin is partly covered by, or covers, another coin.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short reason: the markings, colours or features that decided the value.",
+                        },
+                    },
+                    "required": ["value", "x", "y", "radius", "confidence", "overlapping"],
+                },
+            },
+            "notes": {"type": "string", "description": "Anything the user should know (blur, glare, uncertain coins)."},
+        },
+        "required": ["coins"],
+    },
+}
+
+AI_PROMPT = (
+    "This photo shows Indian rupee coins. Find EVERY coin, including coins that overlap or are partly hidden "
+    "under others, and call report_coins once.\n"
+    "For each coin give its face value (1, 2, 5, 10 or 20 rupees), the centre (x, y) and radius in pixels of "
+    "THIS image, your confidence, and whether it overlaps another coin.\n"
+    "How to decide the value: read the number and design on the coin when visible; the Rs 10 is bimetallic "
+    "(a different-coloured ring and centre); compare sizes of coins in the same photo (Rs 1 is the smallest "
+    "of the plain coins; Rs 2, Rs 5 and Rs 20 are larger; the Rs 20 has 12 sides); consider colour and edge "
+    "(milled or plain). For a partly hidden coin, estimate the centre and radius from its visible arc and "
+    "use value 0 only if its value really cannot be told. Never invent coins that are not there, and do not "
+    "count the same coin twice. In `reason`, name the evidence you used."
+)
+
+
+def _image_to_b64(rgb, max_side=1280):
+    h, w = rgb.shape[:2]
+    k = min(1.0, max_side / max(h, w))
+    if k < 1:
+        rgb = cv2.resize(rgb, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        raise RuntimeError("Could not encode the image.")
+    return base64.b64encode(buf.tobytes()).decode("ascii"), rgb.shape[1], rgb.shape[0]
+
+
+def parse_ai_reply(data, width, height):
+    """Turn the API's JSON reply into a clean list of coin dicts. Raises ValueError if unusable."""
+    payload = None
+    for block in data.get("content", []):
+        if block.get("type") == "tool_use" and block.get("name") == "report_coins":
+            payload = block.get("input")
+            break
+    if payload is None:  # fall back to JSON written as text
+        for block in data.get("content", []):
+            if block.get("type") == "text":
+                m = re.search(r"\{.*\}", block.get("text", ""), re.S)
+                if m:
+                    try:
+                        payload = json.loads(m.group(0))
+                        break
+                    except json.JSONDecodeError:
+                        pass
+    if not isinstance(payload, dict) or not isinstance(payload.get("coins"), list):
+        raise ValueError("The AI reply did not contain a coin list.")
+
+    coins = []
+    for item in payload["coins"]:
+        try:
+            v = int(item.get("value", 0))
+            x, y, r = float(item["x"]), float(item["y"]), float(item["radius"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if v not in AI_DENOMS:
+            v = 0
+        if not (0 <= x <= width and 0 <= y <= height) or r < 4:
+            continue
+        r = min(r, max(width, height) / 2)
+        conf = item.get("confidence", "medium")
+        coins.append(
+            {
+                "x": x, "y": y, "r": r, "value": v,
+                "conf": {"high": "High", "medium": "Medium", "low": "Low"}.get(conf, "Medium"),
+                "overlap": bool(item.get("overlapping", False)),
+                "reason": str(item.get("reason", ""))[:160],
+                "mm": None,
+            }
+        )
+    # Drop exact duplicates the model may have listed twice.
+    coins.sort(key=lambda c: (round(c["y"] / max(height / 8, 1)), c["x"]))
+    kept = []
+    for c in coins:
+        dup = any(
+            np.hypot(c["x"] - k["x"], c["y"] - k["y"]) < 0.35 * min(c["r"], k["r"]) and abs(c["r"] - k["r"]) < 0.3 * k["r"]
+            for k in kept
+        )
+        if not dup:
+            kept.append(c)
+    return kept, str(payload.get("notes", ""))[:400]
+
+
+def explain_api_error(status, body):
+    msg = ""
+    try:
+        msg = body.get("error", {}).get("message", "")
+    except Exception:
+        pass
+    if status == 401:
+        return "The API key was not accepted. Please check the key and try again."
+    if status == 403:
+        return "This API key is not allowed to use that model."
+    if status == 404:
+        return "That AI model was not found for this key. Try the other model choice in the sidebar."
+    if status == 413:
+        return "The picture is too large to send. Try a smaller photo."
+    if status == 429:
+        return "Too many requests or the usage limit was reached. Wait a minute and try again."
+    if status in (500, 502, 503, 529):
+        return "The AI service is busy right now. Please try again in a moment."
+    return f"The AI service returned an error ({status}). {msg}".strip()
+
+
+def ai_detect_coins(rgb, api_key, model, timeout=90):
+    """Send the picture to Claude and return (coins, notes, width, height, rgb_sent).
+
+    Coordinates in `coins` are in the pixel space of the returned `rgb_sent`.
+    """
+    b64, w, h = _image_to_b64(rgb)
+    k = min(1.0, 1280 / max(rgb.shape[:2]))
+    sent = rgb if k >= 1 else cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)
+    body = {
+        "model": model,
+        "max_tokens": 4000,
+        "tools": [AI_TOOL],
+        "tool_choice": {"type": "tool", "name": "report_coins"},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
+                    {"type": "text", "text": AI_PROMPT + f"\nThe image is {w} x {h} pixels."},
+                ],
+            }
+        ],
+    }
+    headers = {"x-api-key": api_key, "anthropic-version": API_VERSION, "content-type": "application/json"}
+    try:
+        resp = requests.post(API_URL, headers=headers, json=body, timeout=timeout)
+    except requests.exceptions.Timeout:
+        raise RuntimeError("The AI took too long to answer. Please try again.")
+    except requests.exceptions.RequestException:
+        raise RuntimeError("Could not reach the AI service. Check the internet connection and try again.")
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.status_code != 200:
+        raise RuntimeError(explain_api_error(resp.status_code, data))
+    try:
+        coins, notes = parse_ai_reply(data, w, h)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    return coins, notes, w, h, sent
 
 
 def analyse_frame(rgb, S, max_side=1000, anchor=None):
